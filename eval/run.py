@@ -22,9 +22,11 @@ from pathlib import Path
 import psycopg
 from pgvector.psycopg import register_vector
 
-from app.config import DATABASE_URL, RETRIEVAL_MODE
+from app import config
+from app.config import DATABASE_URL, EMBED_MODEL, RETRIEVAL_MODE
 from app.embeddings import embed_query
 from app.retrieve import MODES, retrieve
+from eval.tracking import log_run, prompt_version
 
 HERE = Path(__file__).parent
 DEPTH = 10  # rank positions we look at
@@ -71,8 +73,27 @@ def evaluate_retrieval(conn, questions):
     return results, per_question, embed_ms
 
 
+def answer_with_quota_wait(question, passages, llm, wait_s: float = 65):
+    """answer_question for scripts (sync). If the per-minute quota is still exhausted after the
+    client's own retries (HTTP 429), wait for the window to reset and try once more instead of
+    losing the run. A used-up DAILY quota (QuotaExceeded) is not waited for: it stops the run."""
+    import asyncio
+
+    import httpx
+
+    from app.answer import answer_question
+
+    try:
+        return asyncio.run(answer_question(question, passages, llm))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 429:
+            raise
+        time.sleep(wait_s)
+        return asyncio.run(answer_question(question, passages, llm))
+
+
 def evaluate_answers(conn, questions, mode):
-    from app.answer import AnswerError, answer_question
+    from app.answer import AnswerError
     from app.llm import get_llm
 
     llm = get_llm()
@@ -82,7 +103,7 @@ def evaluate_answers(conn, questions, mode):
         retrieved = {p.pmid for p in passages}
         t = time.perf_counter()
         try:
-            a = answer_question(q["question"], passages, llm)
+            a = answer_with_quota_wait(q["question"], passages, llm)
             cited = {p.pmid for p in a.sources}
             rows.append(
                 {
@@ -91,6 +112,8 @@ def evaluate_answers(conn, questions, mode):
                     "attempts": a.attempts,
                     "relevant_retrieved": bool(retrieved & set(q["relevant"])),
                     "relevant_cited": bool(cited & set(q["relevant"])),
+                    "prompt_tokens": a.prompt_tokens,
+                    "completion_tokens": a.completion_tokens,
                     "seconds": time.perf_counter() - t,
                 }
             )
@@ -100,6 +123,7 @@ def evaluate_answers(conn, questions, mode):
             )
         time.sleep(20)  # free tier: 8k tokens/min ~ 3 questions/min
     n = len(rows)
+    token_counts = [r["prompt_tokens"] + r["completion_tokens"] for r in rows if "prompt_tokens" in r]
     answered = [r for r in rows if r["status"] == "answered"]
     with_relevant = [r for r in rows if r.get("relevant_retrieved")]
     return {
@@ -114,6 +138,8 @@ def evaluate_answers(conn, questions, mode):
             sum(r["relevant_cited"] for r in with_relevant) / len(with_relevant) if with_relevant else None
         ),
         "median_s": statistics.median(r["seconds"] for r in rows),
+        # tokens per question decide how many questions fit the free daily quota (200k tokens)
+        "median_tokens": statistics.median(token_counts) if token_counts else None,
         "rows": rows,
     }
 
@@ -161,10 +187,32 @@ def main() -> None:
                 f"not found {ans['not_found']:.0%} · refused {ans['refused']:.0%} · "
                 f"valid on 1st attempt {ans['first_attempt_valid']:.0%} · "
                 f"cites source article when retrieved {ans['cites_source_when_retrieved']:.0%} · "
-                f"median {ans['median_s']:.1f} s"
+                f"median {ans['median_s']:.1f} s · median {ans['median_tokens']} tokens/question"
             )
 
     (HERE / "results.json").write_text(json.dumps(report, indent=2))
+
+    # One MLflow run per retrieval mode (so modes compare side by side), one for the answers.
+    common = {"n_questions": len(questions), "embed_model": EMBED_MODEL, "question_set": "questions.jsonl"}
+    for mode, m in results.items():
+        log_run(f"retrieval-{mode}", {"kind": "retrieval", "mode": mode, "depth": DEPTH, **common}, m)
+    if args.answers:
+        ans = report["answers"]
+        log_run(
+            "answers",
+            {
+                "kind": "answers",
+                "model": ans["model"],
+                "mode": ans["mode"],
+                "top_k": config.TOP_K,
+                "reasoning_effort": config.LLM_REASONING_EFFORT or "default",
+                "prompt_version": prompt_version(),
+                "max_prompt_tokens": config.MAX_PROMPT_TOKENS,
+                **common,
+            },
+            {k: v for k, v in ans.items() if isinstance(v, int | float) and not isinstance(v, bool)},
+            report=ans,
+        )
 
 
 if __name__ == "__main__":

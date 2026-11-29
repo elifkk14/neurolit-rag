@@ -1,5 +1,5 @@
 -r requirements.txt
 pytest==8.3.4
 ruff==0.8.4
-httpx==0.28.1
 pytest-cov==6.0.0
+mlflow-skinny==2.19.0

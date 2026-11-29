@@ -62,5 +62,32 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository }}:latest
             ghcr.io/${{ github.repository }}:${{ github.sha }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    # main only: tell Render to pull the new image, then smoke-test the live service.
+    # RENDER_DEPLOY_HOOK is the service's deploy hook URL (Render > Settings > Deploy Hook),
+    # stored as a GitHub secret because anyone with the URL can trigger deploys.
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      APP_URL: https://neurolit-2e56.onrender.com
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trigger deploy on Render
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK" ]; then
+            echo "::warning::RENDER_DEPLOY_HOOK secret not set: skipping deploy, smoke-testing the current version"
+            echo "EXPECT=" >> "$GITHUB_ENV"
+          else
+            curl -fsS -X POST "$RENDER_DEPLOY_HOOK" > /dev/null
+            echo "EXPECT=--expect-version ${{ github.sha }}" >> "$GITHUB_ENV"
+          fi
+      - name: Smoke test the live service
+        # up to 10 min: Render pulls the image and starts it; the old version serves until then
+        run: python3 scripts/smoke.py "$APP_URL" $EXPECT --wait 600

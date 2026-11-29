@@ -6,8 +6,8 @@
 
 from contextlib import contextmanager
 
+import httpx
 import pytest
-import requests
 from fastapi.testclient import TestClient
 
 import app.main as main
@@ -50,7 +50,7 @@ def client(monkeypatch):
 
 def test_health_reports_chunk_count(client):
     main.app.state.llm = FakeLLM()
-    assert client.get("/health").json() == {"status": "ok", "chunks": 6007, "llm": "fake"}
+    assert client.get("/health").json() == {"status": "ok", "chunks": 6007, "llm": "fake", "version": "dev"}
 
 
 def test_health_is_503_when_database_is_down(client):
@@ -91,8 +91,8 @@ def test_ask_is_503_when_llm_provider_is_down(client):
     class DownLLM:
         name = "down"
 
-        def complete_json(self, system, user):
-            raise requests.ConnectionError("no route")
+        async def complete_json(self, system, user):
+            raise httpx.ConnectError("no route")
 
     main.app.state.llm = DownLLM()
     assert client.post("/ask", json={"question": "tau?"}).status_code == 503
@@ -134,3 +134,78 @@ def test_client_id_uses_forwarded_header_only_when_trusted(client, monkeypatch):
         assert r.status_code == 200
     r = client.post("/ask", json={"question": "tau?"}, headers={"X-Forwarded-For": "1.1.1.1"})
     assert r.status_code == 429
+
+
+def test_ask_reports_token_usage(client):
+    main.app.state.llm = FakeLLM(ANSWER)
+    usage = client.post("/ask", json={"question": "tau?"}).json()["usage"]
+    assert usage == {
+        "prompt_tokens": 100,
+        "completion_tokens": 10,
+        "abstracts_used": 1,
+        "abstracts_dropped": 0,
+    }
+
+
+def test_ask_is_503_with_retry_after_when_daily_quota_is_used_up(client):
+    from app.llm import QuotaExceeded
+
+    class NoQuotaLLM:
+        name = "no-quota"
+
+        async def complete_json(self, system, user):
+            raise QuotaExceeded(167)
+
+    main.app.state.llm = NoQuotaLLM()
+    resp = client.post("/ask", json={"question": "tau?"})
+    assert resp.status_code == 503 and "quota" in resp.json()["detail"]
+    assert resp.headers["retry-after"] == "168"
+
+
+def test_questions_waiting_for_the_llm_do_not_block_each_other(client):
+    """100 questions at once, each waiting 0.5 s for a (fake) LLM, finish in about 0.5 s.
+
+    The old design (plain `def`, one worker thread per request) is capped by the 40-thread pool:
+    100 requests take 3 rounds, about 1.5 s, so this test would fail on it."""
+    import asyncio
+    import time
+
+    from app.llm import Completion
+
+    class SlowLLM:
+        name = "slow"
+
+        async def complete_json(self, system, user):
+            await asyncio.sleep(0.5)
+            return Completion('{"found": true, "answer": "Tau PET predicts decline [111].", "citations": []}')
+
+    main.app.state.llm = SlowLLM()
+
+    async def burst():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+            return await asyncio.gather(*[http.post("/ask", json={"question": "tau?"}) for _ in range(100)])
+
+    t = time.perf_counter()
+    responses = asyncio.run(burst())
+    elapsed = time.perf_counter() - t
+    assert all(r.status_code == 200 for r in responses)
+    assert elapsed < 1.2, elapsed
+
+
+def test_ask_reports_the_checks_the_answer_passed(client):
+    main.app.state.llm = FakeLLM(
+        {
+            "found": True,
+            "answer": "Tau PET predicts decline [111]. It is a strong signal [111].",
+            "citations": [],
+        }
+    )
+    checks = client.post("/ask", json={"question": "tau?"}).json()["checks"]
+    assert checks == {
+        "sentences": 2,
+        "cited_sentences": 2,
+        "cited_pmids_retrieved": True,
+        "attempt": 1,
+        "max_attempts": 2,
+    }

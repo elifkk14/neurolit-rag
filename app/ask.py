@@ -5,6 +5,7 @@ python -m app.ask "How does tau PET differ from amyloid PET?"
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 
@@ -32,7 +33,7 @@ def main() -> None:
         t0 = time.perf_counter()
         passages = retrieve(conn, question)
         t1 = time.perf_counter()
-    result = answer_question(question, passages, get_llm())
+    result = asyncio.run(answer_question(question, passages, get_llm()))
     t2 = time.perf_counter()
 
     print(f"\nQ: {question}\n")
@@ -41,7 +42,8 @@ def main() -> None:
         print(f"  [{p.pmid}] {p.title} ({p.journal}, {p.year})\n           {p.url}")
     print(
         f"\n{result.model} · attempts {result.attempts} · model load {t_load:.1f} s (once) · "
-        f"retrieval {1000 * (t1 - t0):.0f} ms · LLM {t2 - t1:.1f} s"
+        f"retrieval {1000 * (t1 - t0):.0f} ms · LLM {t2 - t1:.1f} s · "
+        f"tokens {result.prompt_tokens} in / {result.completion_tokens} out"
     )
 
 

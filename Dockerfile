@@ -26,6 +26,10 @@ RUN useradd --create-home --uid 1000 neurolit && chown -R neurolit /srv /opt/mod
 USER neurolit
 
 ENV HF_HUB_OFFLINE=1
+# Which commit this image was built from; /health reports it, so the post-deploy smoke test can
+# tell the new version from the old one that keeps serving until the switch.
+ARG GIT_SHA=dev
+ENV GIT_SHA=${GIT_SHA}
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:' + __import__('os').environ.get('PORT', '8000') + '/health', timeout=4)"

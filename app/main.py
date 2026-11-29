@@ -7,23 +7,33 @@ open http://localhost:8000/docs      # interactive API docs (Swagger), generated
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import requests
+import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pgvector.psycopg import register_vector
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
 from app import config
-from app.answer import AnswerError, answer_question
+from app.answer import (
+    MAX_ATTEMPTS,
+    AnswerError,
+    answer_question,
+    cited_pmids,
+    sentences,
+    uncited_sentences,
+)
 from app.config import DATABASE_URL
 from app.embeddings import embed_query
-from app.llm import get_llm
+from app.llm import QuotaExceeded, get_llm
+from app.observability import record_question, setup_logging
 from app.ratelimit import SlidingWindowLimiter
 from app.retrieve import retrieve
 
@@ -54,6 +64,23 @@ class Timings(BaseModel):
     llm_ms: float
 
 
+class Usage(BaseModel):
+    prompt_tokens: int  # as counted by the LLM provider, summed over attempts
+    completion_tokens: int  # includes the model's hidden reasoning tokens
+    abstracts_used: int
+    abstracts_dropped: int  # left out to stay within the token budget
+
+
+class Checks(BaseModel):
+    """What the answer passed before it was shown (see app/answer.py check_reply)."""
+
+    sentences: int
+    cited_sentences: int  # an answer with an uncited sentence is never shown, so this equals `sentences`
+    cited_pmids_retrieved: bool  # every cited PMID was one of the retrieved abstracts
+    attempt: int
+    max_attempts: int
+
+
 class AskResponse(BaseModel):
     question: str
     found: bool
@@ -62,6 +89,8 @@ class AskResponse(BaseModel):
     model: str
     attempts: int
     timings: Timings
+    usage: Usage
+    checks: Checks
 
 
 # ---------------------------------------------------------------- app lifecycle
@@ -73,7 +102,7 @@ async def lifespan(app: FastAPI):
     #   - load the embedding model (~7 s)
     #   - open a pool of database connections (opening a connection costs a network round trip)
     #   - create the LLM client (fails fast if the API key is missing)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    setup_logging()  # one JSON object per log line (app/observability.py)
     embed_query("warm-up")
     # check_connection: a hosted database (Neon) suspends when idle and drops connections;
     # the pool tests a connection before handing it out and replaces it if it is dead.
@@ -134,6 +163,13 @@ def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    """Counters in Prometheus text format: a monitoring system (Prometheus, Grafana Cloud) can
+    read this page every few seconds and draw graphs or raise alerts."""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.get("/health")
 def health() -> dict:
     """Liveness + readiness: is the database reachable and does it hold data?"""
@@ -142,33 +178,75 @@ def health() -> dict:
             chunks = conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
     except Exception as exc:  # noqa: BLE001 - any failure means "not healthy"
         raise HTTPException(503, f"database unavailable: {type(exc).__name__}") from exc
-    return {"status": "ok", "chunks": chunks, "llm": app.state.llm.name}
+    return {"status": "ok", "chunks": chunks, "llm": app.state.llm.name, "version": config.GIT_SHA[:7]}
 
 
-# Plain `def` (not async): FastAPI runs it in a worker thread, so a slow LLM call
-# does not block other requests.
+def checks_for(result) -> Checks:
+    """Recomputed from the final answer, so the page shows facts about it, not assumptions."""
+    text = result.answer if result.found else ""
+    retrieved = {p.pmid for p in result.retrieved}
+    return Checks(
+        sentences=len(sentences(text)),
+        cited_sentences=len(sentences(text)) - len(uncited_sentences(text)),
+        cited_pmids_retrieved=all(pmid in retrieved for pmid in cited_pmids(text)),
+        attempt=result.attempts,
+        max_attempts=MAX_ATTEMPTS,
+    )
+
+
+def _retrieve(question: str):
+    with app.state.pool.connection() as conn:
+        return retrieve(conn, question)
+
+
+# async: while one question waits for the LLM (the slow part), the server keeps serving others
+# without a thread per waiting request. Retrieval uses a blocking database driver and CPU-bound
+# embedding, so it runs in a worker thread (asyncio.to_thread) instead of blocking the event loop.
 @app.post("/ask", response_model=AskResponse)
-def ask(req: AskRequest, request: Request) -> AskResponse:
+async def ask(req: AskRequest, request: Request) -> AskResponse:
     check_rate_limit(request)
     question = req.question.strip()
 
     t0 = time.perf_counter()
-    with app.state.pool.connection() as conn:
-        passages = retrieve(conn, question)
+    passages = await asyncio.to_thread(_retrieve, question)
     t1 = time.perf_counter()
 
+    def failed(outcome: str, exc: Exception) -> None:
+        record_question(question, outcome, time.perf_counter() - t0, error=str(exc)[:300])
+
     try:
-        result = answer_question(question, passages, app.state.llm)
+        result = await answer_question(question, passages, app.state.llm)
     except AnswerError as exc:
         # The model kept producing invalid or badly cited answers: refuse rather than show it.
-        log.warning("refused answer for %r: %s", question, exc)
+        failed("refused", exc)
         raise HTTPException(
             502, "The model could not produce a properly cited answer. Try rephrasing."
         ) from exc
-    except requests.RequestException as exc:
-        log.error("LLM provider error: %s", exc)
+    except QuotaExceeded as exc:
+        failed("quota_exceeded", exc)
+        minutes = int(exc.retry_after_s // 60) + 1
+        raise HTTPException(
+            503,
+            f"The free language model quota is used up. Try again in about {minutes} min.",
+            headers={"Retry-After": str(int(exc.retry_after_s) + 1)},
+        ) from exc
+    except httpx.HTTPError as exc:
+        failed("llm_unavailable", exc)
         raise HTTPException(503, "The language model service is unavailable. Try again shortly.") from exc
     t2 = time.perf_counter()
+    record_question(
+        question,
+        "answered" if result.found else "not_found",
+        t2 - t0,
+        retrieval_ms=round(1000 * (t1 - t0), 1),
+        llm_ms=round(1000 * (t2 - t1), 1),
+        attempts=result.attempts,
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        abstracts_used=len(result.retrieved),
+        abstracts_cited=len(result.sources),
+        model=result.model,
+    )
 
     return AskResponse(
         question=question,
@@ -183,4 +261,11 @@ def ask(req: AskRequest, request: Request) -> AskResponse:
         model=result.model,
         attempts=result.attempts,
         timings=Timings(retrieval_ms=round(1000 * (t1 - t0), 1), llm_ms=round(1000 * (t2 - t1), 1)),
+        checks=checks_for(result),
+        usage=Usage(
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            abstracts_used=len(result.retrieved),
+            abstracts_dropped=result.dropped,
+        ),
     )

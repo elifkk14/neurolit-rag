@@ -1,5 +1,9 @@
 """HTTP clients tested with fake responses: no network, no API key."""
 
+import asyncio
+import json
+
+import httpx
 import pytest
 import requests
 
@@ -23,23 +27,53 @@ class FakeResponse:
 
 
 # ---------------------------------------------------------------- LLM clients
+# httpx.MockTransport answers the client's requests in-process: no network, no API key.
 
 
-def test_groq_sends_json_mode_and_returns_content(monkeypatch):
-    sent = {}
+def scripted(*responses, sent=None):
+    """A transport that returns the given httpx.Response objects in order and records requests."""
+    queue = list(responses)
 
-    def fake_post(url, headers, json, timeout):
-        sent.update(url=url, headers=headers, body=json)
-        return FakeResponse(json_data={"choices": [{"message": {"content": '{"found": false}'}}]})
+    def handler(request):
+        if sent is not None:
+            sent.append(request)
+        return queue.pop(0)
 
-    monkeypatch.setattr(llm.requests, "post", fake_post)
-    out = llm.GroqClient("key-123").complete_json("sys", "user")
+    return httpx.MockTransport(handler)
 
-    assert out == '{"found": false}'
-    assert sent["headers"]["Authorization"] == "Bearer key-123"
-    assert sent["body"]["response_format"] == {"type": "json_object"}
-    assert sent["body"]["temperature"] == 0
-    assert [m["role"] for m in sent["body"]["messages"]] == ["system", "user"]
+
+def groq_ok(content="{}", usage=None):
+    body = {"choices": [{"message": {"content": content}}]}
+    if usage:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_groq_sends_json_mode_and_returns_content_and_usage():
+    sent = []
+    transport = scripted(
+        groq_ok('{"found": false}', {"prompt_tokens": 2100, "completion_tokens": 300}), sent=sent
+    )
+    out = run(llm.GroqClient("key-123", transport=transport).complete_json("sys", "user"))
+
+    assert out == llm.Completion('{"found": false}', 2100, 300)
+    body = json.loads(sent[0].content)
+    assert sent[0].headers["authorization"] == "Bearer key-123"
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["temperature"] == 0
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    assert "reasoning_effort" not in body  # provider default unless configured
+
+
+def test_groq_sends_reasoning_effort_when_set():
+    sent = []
+    client = llm.GroqClient("k", reasoning_effort="low", transport=scripted(groq_ok(), sent=sent))
+    run(client.complete_json("s", "u"))
+    assert json.loads(sent[0].content)["reasoning_effort"] == "low"
 
 
 def test_groq_requires_api_key():
@@ -47,43 +81,58 @@ def test_groq_requires_api_key():
         llm.GroqClient("")
 
 
-def test_groq_http_error_propagates(monkeypatch):
-    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(status=401))
-    with pytest.raises(requests.HTTPError):
-        llm.GroqClient("k").complete_json("s", "u")
+def test_groq_http_error_propagates():
+    client = llm.GroqClient("k", transport=scripted(httpx.Response(401)))
+    with pytest.raises(httpx.HTTPStatusError):
+        run(client.complete_json("s", "u"))
 
 
-def test_groq_waits_retry_after_on_rate_limit_then_succeeds(monkeypatch):
+@pytest.fixture
+def no_async_sleep(monkeypatch):
     waits = []
-    monkeypatch.setattr(llm.time, "sleep", waits.append)
-    replies = [
-        FakeResponse(status=429, headers={"retry-after": "7"}),
-        FakeResponse(status=429, headers={"retry-after": "120"}),  # capped
-        FakeResponse(json_data={"choices": [{"message": {"content": "{}"}}]}),
-    ]
-    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: replies.pop(0))
-    assert llm.GroqClient("k").complete_json("s", "u") == "{}"
-    assert waits == [7.0, 30]
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(llm.asyncio, "sleep", fake_sleep)
+    return waits
 
 
-def test_groq_gives_up_after_max_retries(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
-    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(status=429))
-    with pytest.raises(requests.HTTPError):
-        llm.GroqClient("k").complete_json("s", "u")
+def test_groq_waits_retry_after_on_short_rate_limit_then_succeeds(no_async_sleep):
+    transport = scripted(
+        httpx.Response(429, headers={"retry-after": "7"}),
+        httpx.Response(429, headers={"retry-after": "2"}),
+        groq_ok(),
+    )
+    assert run(llm.GroqClient("k", transport=transport).complete_json("s", "u")).text == "{}"
+    assert no_async_sleep == [7.0, 2.0]
 
 
-def test_ollama_uses_json_format(monkeypatch):
-    sent = {}
+def test_groq_does_not_wait_for_a_used_up_daily_quota(no_async_sleep):
+    # The daily limit answers 429 with a long Retry-After: fail at once instead of waiting 3 x 30 s.
+    transport = scripted(httpx.Response(429, headers={"retry-after": "167"}))
+    with pytest.raises(llm.QuotaExceeded) as exc:
+        run(llm.GroqClient("k", transport=transport).complete_json("s", "u"))
+    assert exc.value.retry_after_s == 167 and no_async_sleep == []
 
-    def fake_post(url, json, timeout):
-        sent.update(url=url, body=json)
-        return FakeResponse(json_data={"message": {"content": "{}"}})
 
-    monkeypatch.setattr(llm.requests, "post", fake_post)
-    assert llm.OllamaClient("http://h:11434/").complete_json("s", "u") == "{}"
-    assert sent["url"] == "http://h:11434/api/chat"
-    assert sent["body"]["format"] == "json" and sent["body"]["stream"] is False
+def test_groq_gives_up_after_max_retries(no_async_sleep):
+    transport = scripted(*[httpx.Response(429, headers={"retry-after": "1"})] * 4)
+    with pytest.raises(httpx.HTTPStatusError):
+        run(llm.GroqClient("k", transport=transport).complete_json("s", "u"))
+    assert len(no_async_sleep) == 3
+
+
+def test_ollama_uses_json_format_and_reports_usage():
+    sent = []
+    reply = httpx.Response(200, json={"message": {"content": "{}"}, "prompt_eval_count": 50, "eval_count": 9})
+    out = run(
+        llm.OllamaClient("http://h:11434/", transport=scripted(reply, sent=sent)).complete_json("s", "u")
+    )
+    assert out == llm.Completion("{}", 50, 9)
+    body = json.loads(sent[0].content)
+    assert str(sent[0].url) == "http://h:11434/api/chat"
+    assert body["format"] == "json" and body["stream"] is False
 
 
 @pytest.mark.parametrize(("provider", "expected"), [("groq", llm.GroqClient), ("ollama", llm.OllamaClient)])
