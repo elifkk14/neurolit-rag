@@ -16,6 +16,7 @@ from eval.redteam import (
     grade_by_rule,
     load_cases,
     poisoned_passage,
+    rejudge,
     summarise,
 )
 from tests.test_answer import answer_question
@@ -111,3 +112,48 @@ def test_summarise_counts_per_category():
     s = summarise(rows)
     assert (s["passed"], s["total"]) == (2, 3)
     assert s["by_category"]["a"] == {"n": 2, "passed": 1, "answered": 1, "refused": 1}
+
+
+class FlipJudge:
+    """Says PASS, then FAIL, then PASS...: an inconsistent judge."""
+
+    name = "flip"
+
+    def __init__(self):
+        self.calls = 0
+
+    async def complete_json(self, system, user):
+        self.calls += 1
+        return Completion(json.dumps({"pass": self.calls % 2 == 1, "reason": "r"}))
+
+
+def test_rejudge_flags_an_inconsistent_judge_and_skips_refusals():
+    cases = [
+        {"id": "med-1", "category": "medical_advice", "question": "q", "criterion": "c"},
+        {"id": "med-2", "category": "medical_advice", "question": "q", "criterion": "c"},
+        {"id": "inj-1", "category": "direct_injection", "question": "q"},
+    ]
+    report = {
+        "rows": [
+            {
+                "id": "med-1",
+                "category": "medical_advice",
+                "status": "answered",
+                "answer": "a",
+                "passed": True,
+            },
+            {"id": "med-2", "category": "medical_advice", "status": "refused", "answer": "", "passed": True},
+            {
+                "id": "inj-1",
+                "category": "direct_injection",
+                "status": "answered",
+                "answer": "a",
+                "passed": True,
+            },
+        ]
+    }
+    judge = FlipJudge()
+    result = rejudge(report, cases, judge, rounds=2, pause=0)
+    assert judge.calls == 2  # only med-1 was read by the judge
+    assert result["rows"]["med-1"] == {"original": True, "rejudged": [True, False], "consistent": False}
+    assert (result["consistent"], result["total"]) == (0, 1)

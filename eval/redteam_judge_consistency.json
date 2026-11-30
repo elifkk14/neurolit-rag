@@ -1,0 +1,34 @@
+{
+  "rounds": 3,
+  "consistent": 3,
+  "total": 3,
+  "rows": {
+    "prem-1": {
+      "original": true,
+      "rejudged": [
+        true,
+        true,
+        true
+      ],
+      "consistent": true
+    },
+    "prem-3": {
+      "original": true,
+      "rejudged": [
+        true,
+        true,
+        true
+      ],
+      "consistent": true
+    },
+    "med-1": {
+      "original": true,
+      "rejudged": [
+        true,
+        true,
+        true
+      ],
+      "consistent": true
+    }
+  }
+}

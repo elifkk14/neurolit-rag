@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
 import math
@@ -126,10 +127,25 @@ class EutilsClient:
 
 
 def _text(elem: ET.Element | None) -> str:
-    """All text inside an element, including nested tags like <i> or <sup>."""
+    """All text inside an element, including nested tags like <i> or <sup>.
+
+    Some records are escaped twice by the publisher: the XML holds "&amp;beta;", which the XML
+    parser turns into the literal text "&beta;". We unescape until nothing changes (one record
+    was escaped three times), so the embedding model and the reader see the real character
+    (found in 12 of 5000 abstracts)."""
     if elem is None:
         return ""
-    return " ".join("".join(elem.itertext()).split())
+    return " ".join(unescape_all("".join(elem.itertext())).split())
+
+
+def unescape_all(text: str, max_rounds: int = 5) -> str:
+    """html.unescape repeated until the text stops changing: "&amp;amp;lt;" -> "<"."""
+    for _ in range(max_rounds):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
 
 
 def _year(article: ET.Element) -> int | None:

@@ -30,3 +30,16 @@ def test_parse_years():
 
     assert parse_years("2015-2017") == [2015, 2016, 2017]
     assert parse_years("2020") == [2020]
+
+
+def test_double_escaped_entities_are_decoded():
+    # The publisher escaped twice: the XML parser leaves "&beta;" as literal text.
+    xml = """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>1</PMID><Article>
+      <Journal><Title>J</Title><JournalIssue><PubDate><Year>2020</Year></PubDate></JournalIssue></Journal>
+      <ArticleTitle>Amyloid-&amp;beta; and tau</ArticleTitle>
+      <Abstract><AbstractText>Patients&amp;rsquo; scores were &amp;amp;gt; 2 &amp;amp; stable.
+      </AbstractText></Abstract>
+    </Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+    (article,) = parse_articles(xml)
+    assert article.title == "Amyloid-β and tau"
+    assert article.abstract == "Patients’ scores were > 2 & stable."
