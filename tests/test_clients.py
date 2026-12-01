@@ -87,6 +87,28 @@ def test_groq_http_error_propagates():
         run(client.complete_json("s", "u"))
 
 
+def test_groq_invalid_json_reply_is_returned_for_answer_validation_not_raised():
+    # Groq's JSON mode answers 400 when the model's reply is not valid JSON.
+    rejected = httpx.Response(
+        400,
+        json={
+            "error": {
+                "code": "json_validate_failed",
+                "message": "Failed to generate JSON",
+                "failed_generation": "Tau PET is a poem",
+            }
+        },
+    )
+    out = run(llm.GroqClient("k", transport=scripted(rejected)).complete_json("s", "u"))
+    assert out == llm.Completion("Tau PET is a poem", 0, 0)
+
+
+def test_groq_other_400_errors_still_raise():
+    bad = httpx.Response(400, json={"error": {"code": "model_not_found", "message": "no"}})
+    with pytest.raises(httpx.HTTPStatusError):
+        run(llm.GroqClient("k", transport=scripted(bad)).complete_json("s", "u"))
+
+
 @pytest.fixture
 def no_async_sleep(monkeypatch):
     waits = []

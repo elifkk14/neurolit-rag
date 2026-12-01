@@ -15,7 +15,9 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pgvector.psycopg import register_vector
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from psycopg_pool import ConnectionPool
@@ -59,6 +61,20 @@ class Source(BaseModel):
     score: float
 
 
+class Retrieved(BaseModel):
+    """An abstract the model read for this question (cited or not), in search-rank order.
+
+    The page draws these on the globe and shows the text the model actually read."""
+
+    pmid: str
+    title: str
+    journal: str
+    year: int | None
+    url: str
+    score: float
+    text: str
+
+
 class Timings(BaseModel):
     retrieval_ms: float
     llm_ms: float
@@ -86,6 +102,7 @@ class AskResponse(BaseModel):
     found: bool
     answer: str
     sources: list[Source]
+    retrieved: list[Retrieved]
     model: str
     attempts: int
     timings: Timings
@@ -121,6 +138,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="NeuroLit", version="0.1.0", lifespan=lifespan)
+# The globe's map of all 5,000 abstracts is ~900 KB of JSON; gzip sends it as ~300 KB.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
 app.state.client_limiter = SlidingWindowLimiter(
     config.RATE_LIMIT_PER_CLIENT, config.RATE_LIMIT_CLIENT_WINDOW_S
 )
@@ -161,6 +181,12 @@ def check_rate_limit(request: Request) -> None:
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
+
+
+@app.get("/simple", include_in_schema=False)
+def simple() -> FileResponse:
+    """Text-only page: for browsers without WebGL, screen readers, or a slow connection."""
+    return FileResponse(STATIC / "simple.html")
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -257,6 +283,18 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
                 pmid=p.pmid, title=p.title, journal=p.journal, year=p.year, url=p.url, score=round(p.score, 3)
             )
             for p in result.sources
+        ],
+        retrieved=[
+            Retrieved(
+                pmid=p.pmid,
+                title=p.title,
+                journal=p.journal,
+                year=p.year,
+                url=p.url,
+                score=round(p.score, 3),
+                text=p.text.removeprefix(p.title + "\n"),  # chunks start with the title
+            )
+            for p in result.retrieved
         ],
         model=result.model,
         attempts=result.attempts,

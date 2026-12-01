@@ -103,6 +103,37 @@ def test_index_page_is_served(client):
     assert r.status_code == 200 and "NeuroLit" in r.text
 
 
+def test_text_version_is_served_for_browsers_without_webgl(client):
+    assert "/simple" in client.get("/").text  # the globe page links to it
+    r = client.get("/simple")
+    assert r.status_code == 200 and "NeuroLit" in r.text
+
+
+def test_globe_map_is_served_compressed(client):
+    r = client.get("/static/globe.json", headers={"Accept-Encoding": "gzip"})
+    assert r.status_code == 200 and r.headers["content-encoding"] == "gzip"
+    docs = r.json()["docs"]
+    assert len(docs) == 5000 and {"pmid", "p", "year", "title"} <= set(docs[0])
+
+
+def test_ask_returns_what_the_model_read_without_the_title_line(client, monkeypatch):
+    main.app.state.llm = FakeLLM(ANSWER)
+    passages = [Passage("111", "Tau PET study", 2021, "J1", "Tau PET study\nTau PET predicts decline.", 0.9)]
+    monkeypatch.setattr(main, "retrieve", lambda conn, q: passages)
+    body = client.post("/ask", json={"question": "tau vs amyloid?"}).json()
+    assert body["retrieved"] == [
+        {
+            "pmid": "111",
+            "title": "Tau PET study",
+            "journal": "J1",
+            "year": 2021,
+            "url": "https://pubmed.ncbi.nlm.nih.gov/111/",
+            "score": 0.9,
+            "text": "Tau PET predicts decline.",
+        }
+    ]
+
+
 ANSWER = {"found": True, "answer": "Tau PET predicts decline [111].", "citations": []}
 
 

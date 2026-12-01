@@ -42,6 +42,13 @@ class LLMClient(Protocol):
     async def complete_json(self, system: str, user: str) -> Completion: ...
 
 
+def _json_rejected(resp: httpx.Response) -> bool:
+    try:
+        return resp.json()["error"]["code"] == "json_validate_failed"
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 class GroqClient:
     """Groq exposes an OpenAI-compatible chat completions API."""
 
@@ -85,6 +92,13 @@ class GroqClient:
                     "Groq rate limit, waiting %.0f s (retry %d/%d)", wait, attempt + 1, self.MAX_RETRIES
                 )
                 await asyncio.sleep(wait)
+        if resp.status_code == 400 and _json_rejected(resp):
+            # In JSON mode Groq checks the reply itself and, if it is not valid JSON, answers
+            # 400 "json_validate_failed" instead of returning it. That is a bad reply from the
+            # model, not a broken request: hand back what it wrote, so answer_question rejects
+            # it like any other invalid reply and gives the model its second attempt.
+            log.warning("Groq rejected the model's reply as invalid JSON")
+            return Completion(resp.json()["error"].get("failed_generation") or "", 0, 0)
         resp.raise_for_status()
         data = resp.json()
         usage = data.get("usage") or {}
