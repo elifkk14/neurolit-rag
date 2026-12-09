@@ -76,7 +76,8 @@ def evaluate_retrieval(conn, questions):
 def answer_with_quota_wait(question, passages, llm, wait_s: float = 65):
     """answer_question for scripts (sync). If the per-minute quota is still exhausted after the
     client's own retries (HTTP 429), wait for the window to reset and try once more instead of
-    losing the run. A used-up DAILY quota (QuotaExceeded) is not waited for: it stops the run."""
+    losing the run; a dropped connection is retried once too. A used-up DAILY quota
+    (QuotaExceeded) is not waited for: it stops the run."""
     import asyncio
 
     import httpx
@@ -89,6 +90,10 @@ def answer_with_quota_wait(question, passages, llm, wait_s: float = 65):
         if exc.response.status_code != 429:
             raise
         time.sleep(wait_s)
+        return asyncio.run(answer_question(question, passages, llm))
+    except httpx.TransportError:
+        # A dropped connection (Wi-Fi blip, DNS) once cost a run 22 answered questions.
+        time.sleep(10)
         return asyncio.run(answer_question(question, passages, llm))
 
 
