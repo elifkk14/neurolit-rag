@@ -56,6 +56,7 @@ class Article:
     abstract: str
     year: int | None
     journal: str
+    is_retracted: bool = False
 
 
 # ---------------------------------------------------------------- HTTP
@@ -171,6 +172,13 @@ def _abstract(article: ET.Element) -> str:
     return "\n".join(parts)
 
 
+def _is_retracted(article: ET.Element) -> bool:
+    for pub_type in article.findall(".//PublicationType"):
+        if pub_type.get("UI") == "D016441":
+            return True
+    return False
+
+
 def parse_articles(xml_text: str) -> list[Article]:
     root = ET.fromstring(xml_text)
     articles = []
@@ -188,6 +196,7 @@ def parse_articles(xml_text: str) -> list[Article]:
                 title=_text(art.find("ArticleTitle")),
                 abstract=abstract,
                 year=_year(art),
+                is_retracted=_is_retracted(art),
                 journal=_text(art.find("Journal/Title")),
             )
         )
