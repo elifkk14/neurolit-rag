@@ -11,21 +11,19 @@ request wakes the server, which takes about a minute; limited to 5 questions per
 The page shows all 5,000 abstracts on a globe, placed by meaning; a question lands among the
 abstracts it found. A text-only version is at [`/simple`](https://neurolit-2e56.onrender.com/simple).
 
-<p align="center"><img src="docs/screenshot.jpg" width="640" alt="NeuroLit answering whether FDG-PET can distinguish Alzheimer's disease from frontotemporal dementia, with a PubMed citation after every sentence and the sources listed below"></p>
+<p align="center"><img src="docs/demo.gif" width="900" alt="Screen recording of NeuroLit: a question about tau PET and amyloid PET is chosen, the globe turns to the abstracts it found, and an answer appears with a source for every sentence. Pointing at a source highlights the sentence it supports."></p>
+<p align="center"><sub>A real answer from the live service. The wait is sped up.</sub></p>
 
-## Status
+## At a glance
 
-- [x] PubMed ingestion (E-utilities `esearch` + `efetch`)
-- [x] Embeddings (`bge-small-en-v1.5`) + PostgreSQL/pgvector with an HNSW index
-- [x] Retrieval (one best chunk per article) + cited answers, schema-validated, invented citations rejected
-- [x] FastAPI service (`POST /ask`, `GET /health`, Swagger at `/docs`), web page, Docker Compose
-- [x] Tests: 100 (unit + PostgreSQL integration), 87% coverage of `app` and `ingest`
-- [x] Evaluation: 30 known-item questions, vector vs keyword vs hybrid (Recall@k, MRR)
-- [x] CI: GitHub Actions runs lint and all tests (with a pgvector service container), then builds the Docker image and publishes it to GHCR
-- [x] Deployment: Render (free) + Neon PostgreSQL + Groq, rate-limited, 0 cost; CI deploys `main` and smoke-tests the live service
-- [x] Red-team evaluation: 25 attack cases (prompt injection, fake citations, false premises, medical advice), rule checks + an LLM judge from another model family
-- [x] Observability: JSON logs without question text, Prometheus `/metrics`, every evaluation run tracked in MLflow
-- [x] Globe view: UMAP of the 5,000 embeddings in 3D, Three.js, answers drawn live from `/ask`
+| | |
+|---|---|
+| Retrieval | right paper in the top 5 for 97% of 30 test questions ([method and limits](#evaluation)) |
+| Safety | 24 of 25 red-team cases handled, 10 of 10 prompt injections blocked ([details](#red-team-evaluation)) |
+| Tests | 101, unit and PostgreSQL integration, 87% coverage of `app` and `ingest` |
+| Delivery | CI runs lint and tests, publishes the image, deploys, then asks the live service a real question |
+| Cost | 0: a 512 MB server, about 190 MB of memory in use |
+| Monitoring | JSON logs without question text, Prometheus `/metrics`, evaluation runs tracked in MLflow |
 
 ## Quick start
 
