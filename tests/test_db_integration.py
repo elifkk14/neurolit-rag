@@ -214,3 +214,39 @@ def test_keyword_search_weights_rare_words_higher(conn, monkeypatch):
     ]
     # "gadolinium" (1 chunk) outweighs "transgenic" + "mice" (5 chunks each) on its own
     assert ranked[0] == "gd"
+
+
+def test_retraction_status_is_stored(conn, monkeypatch):
+    monkeypatch.setattr(load_mod, "embed_passages", fake_embed({"tau": unit((0, 1))}))
+
+    article = doc("1", "tau", "Some abstract.")
+    article["is_retracted"] = True
+
+    load_mod.load(conn, [article])
+
+    row = conn.execute("SELECT is_retracted FROM documents WHERE pmid = '1'").fetchone()
+    assert row[0] is True
+
+
+def test_reload_updates_retraction_status(conn, monkeypatch):
+    # A paper can be retracted after we first downloaded it.
+    monkeypatch.setattr(load_mod, "embed_passages", fake_embed({"tau": unit((0, 1))}))
+    article = doc("1", "tau", "Some abstract.")
+
+    load_mod.load(conn, [{**article, "is_retracted": False}])
+    load_mod.load(conn, [{**article, "is_retracted": True}])
+
+    row = conn.execute("SELECT is_retracted FROM documents WHERE pmid = '1'").fetchone()
+    assert row[0] is True
+
+
+def test_old_download_without_status_keeps_the_known_status(conn, monkeypatch):
+    # Files downloaded before is_retracted existed say nothing about it, so they must not clear a warning.
+    monkeypatch.setattr(load_mod, "embed_passages", fake_embed({"tau": unit((0, 1))}))
+    article = doc("1", "tau", "Some abstract.")
+
+    load_mod.load(conn, [{**article, "is_retracted": True}])
+    load_mod.load(conn, [article])
+
+    row = conn.execute("SELECT is_retracted FROM documents WHERE pmid = '1'").fetchone()
+    assert row[0] is True

@@ -47,16 +47,19 @@ def load(conn: psycopg.Connection, docs: list[dict]) -> int:
         vectors = embed_passages([text for _, _, text in rows])
 
         # 3. write in one transaction: either the whole batch is stored or nothing
+        # Files downloaded before is_retracted existed have no status: NULL keeps what we already know.
         with conn.transaction(), conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT INTO documents (pmid, title, abstract, year, journal)
-                VALUES (%(pmid)s, %(title)s, %(abstract)s, %(year)s, %(journal)s)
+                INSERT INTO documents (pmid, title, abstract, year, journal, is_retracted)
+                VALUES (%(pmid)s, %(title)s, %(abstract)s, %(year)s, %(journal)s,
+                        COALESCE(%(is_retracted)s, false))
                 ON CONFLICT (pmid) DO UPDATE SET
                     title = EXCLUDED.title, abstract = EXCLUDED.abstract,
-                    year = EXCLUDED.year, journal = EXCLUDED.journal
+                    year = EXCLUDED.year, journal = EXCLUDED.journal,
+                    is_retracted = COALESCE(%(is_retracted)s, documents.is_retracted)
                 """,
-                batch,
+                [{"is_retracted": None, **doc} for doc in batch],
             )
             cur.execute("DELETE FROM chunks WHERE pmid = ANY(%s)", ([d["pmid"] for d in batch],))
             cur.executemany(

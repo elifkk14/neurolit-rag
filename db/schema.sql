@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS documents (
     journal  TEXT
 );
 
+-- Set from PubMed publication type D016441. Rows loaded earlier start as false until re-checked.
+ALTER TABLE documents
+    ADD COLUMN IF NOT EXISTS is_retracted BOOLEAN NOT NULL DEFAULT false;
+
 -- One row per searchable piece of text. Most abstracts fit in one chunk; long ones are split.
 CREATE TABLE IF NOT EXISTS chunks (
     id          BIGSERIAL PRIMARY KEY,
