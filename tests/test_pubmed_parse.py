@@ -69,3 +69,19 @@ def test_normal_article_is_not_flagged():
     </Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
     (article,) = parse_articles(xml)
     assert article.is_retracted is False
+
+
+def test_retraction_status_is_read_even_without_an_abstract():
+    # parse_articles skips records without an abstract; a retracted paper may have lost its abstract.
+    from ingest.pubmed import parse_retraction_status
+
+    xml = """<PubmedArticleSet>
+      <PubmedArticle><MedlineCitation><PMID>1</PMID><Article><PublicationTypeList>
+        <PublicationType UI="D016428">Journal Article</PublicationType>
+        <PublicationType UI="D016441">Retracted Publication</PublicationType>
+      </PublicationTypeList></Article></MedlineCitation></PubmedArticle>
+      <PubmedArticle><MedlineCitation><PMID>2</PMID><Article><PublicationTypeList>
+        <PublicationType UI="D016428">Journal Article</PublicationType>
+      </PublicationTypeList></Article></MedlineCitation></PubmedArticle>
+    </PubmedArticleSet>"""
+    assert parse_retraction_status(xml) == {"1": True, "2": False}

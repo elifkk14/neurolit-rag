@@ -19,6 +19,7 @@ from pgvector.psycopg import register_vector
 
 import app.retrieve as retrieve_mod
 import ingest.load as load_mod
+import ingest.refresh_retractions as refresh_mod
 from app.config import EMBED_DIM
 
 pytestmark = pytest.mark.integration
@@ -250,3 +251,52 @@ def test_old_download_without_status_keeps_the_known_status(conn, monkeypatch):
 
     row = conn.execute("SELECT is_retracted FROM documents WHERE pmid = '1'").fetchone()
     assert row[0] is True
+
+
+class FakePubMed:
+    """Answers with the given statuses; an article that is not listed gets no answer."""
+
+    def __init__(self, status: dict[str, bool]):
+        self.status = status
+        self.batches = []
+
+    def fetch_by_ids(self, pmids):
+        self.batches.append(pmids)
+        records = "".join(
+            f"""<PubmedArticle><MedlineCitation><PMID>{pmid}</PMID><Article><PublicationTypeList>
+              <PublicationType UI="{"D016441" if self.status[pmid] else "D016428"}"/>
+            </PublicationTypeList></Article></MedlineCitation></PubmedArticle>"""
+            for pmid in pmids
+            if pmid in self.status
+        )
+        return f"<PubmedArticleSet>{records}</PubmedArticleSet>"
+
+
+def test_refresh_updates_only_the_retraction_status(conn, monkeypatch):
+    monkeypatch.setattr(load_mod, "embed_passages", fake_embed({"": unit((0, 1))}))
+    docs = [doc("1", "A", "a."), doc("2", "B", "b."), {**doc("3", "C", "c."), "is_retracted": True}]
+    load_mod.load(conn, docs)
+    content = (
+        "SELECT d.pmid, title, abstract, c.id, c.text FROM documents d JOIN chunks c USING (pmid) ORDER BY 1"
+    )
+    before = conn.execute(content).fetchall()
+
+    pubmed = FakePubMed({"1": True, "2": False})  # no answer for article 3
+    result = refresh_mod.refresh(conn, pubmed, batch_size=2)
+
+    status = dict(conn.execute("SELECT pmid, is_retracted FROM documents").fetchall())
+    assert status == {"1": True, "2": False, "3": True}  # no answer is not "fine": 3 keeps its warning
+    assert result.checked == 3 and result.missing == ["3"]
+    assert result.newly_retracted == ["1"] and result.cleared == []
+    assert pubmed.batches == [["1", "2"], ["3"]]
+    assert conn.execute(content).fetchall() == before
+
+
+def test_refresh_clears_a_flag_that_pubmed_no_longer_has(conn, monkeypatch):
+    monkeypatch.setattr(load_mod, "embed_passages", fake_embed({"": unit((0, 1))}))
+    load_mod.load(conn, [{**doc("1", "A", "a."), "is_retracted": True}])
+
+    result = refresh_mod.refresh(conn, FakePubMed({"1": False}))
+
+    assert conn.execute("SELECT is_retracted FROM documents").fetchone()[0] is False
+    assert result.cleared == ["1"]
