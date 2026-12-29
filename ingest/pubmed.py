@@ -56,6 +56,7 @@ class Article:
     abstract: str
     year: int | None
     journal: str
+    is_retracted: bool = False
 
 
 # ---------------------------------------------------------------- HTTP
@@ -122,6 +123,11 @@ class EutilsClient:
         )
         return resp.text
 
+    def fetch_by_ids(self, pmids: list[str]) -> str:
+        """Current records of known articles. PubMed leaves out the ones it cannot find."""
+        params = {"id": ",".join(pmids), "rettype": "abstract", "retmode": "xml"}
+        return self.get("efetch.fcgi", params).text
+
 
 # ---------------------------------------------------------------- XML parsing
 
@@ -171,6 +177,13 @@ def _abstract(article: ET.Element) -> str:
     return "\n".join(parts)
 
 
+def _is_retracted(article: ET.Element) -> bool:
+    for pub_type in article.findall(".//PublicationType"):
+        if pub_type.get("UI") == "D016441":
+            return True
+    return False
+
+
 def parse_articles(xml_text: str) -> list[Article]:
     root = ET.fromstring(xml_text)
     articles = []
@@ -188,10 +201,22 @@ def parse_articles(xml_text: str) -> list[Article]:
                 title=_text(art.find("ArticleTitle")),
                 abstract=abstract,
                 year=_year(art),
+                is_retracted=_is_retracted(art),
                 journal=_text(art.find("Journal/Title")),
             )
         )
     return articles
+
+
+def parse_retraction_status(xml_text: str) -> dict[str, bool]:
+    """PMID -> is it retracted? Unlike parse_articles, this keeps records without an abstract."""
+    status = {}
+    for record in ET.fromstring(xml_text).findall("PubmedArticle"):
+        pmid = record.findtext("MedlineCitation/PMID")
+        art = record.find("MedlineCitation/Article")
+        if pmid and art is not None:
+            status[pmid] = _is_retracted(art)
+    return status
 
 
 # ---------------------------------------------------------------- main flow

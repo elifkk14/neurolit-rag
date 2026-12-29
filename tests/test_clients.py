@@ -203,6 +203,13 @@ def test_eutils_adds_ncbi_parameters(no_sleep):
     assert params["api_key"] == "abc" and params["db"] == "pubmed"
 
 
+def test_eutils_fetch_by_ids_asks_for_the_given_articles(no_sleep):
+    session = ScriptedSession(FakeResponse(text="<xml/>"))
+    assert pubmed.EutilsClient(None, None, session).fetch_by_ids(["11", "22"]) == "<xml/>"
+    params = session.calls[0][1]
+    assert params["id"] == "11,22" and params["retmode"] == "xml"
+
+
 def test_eutils_retries_on_429_and_network_errors_then_succeeds(no_sleep):
     session = ScriptedSession(
         FakeResponse(status=429),
